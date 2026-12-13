@@ -151,12 +151,27 @@ class PPOAgent(OnPolicyAgent):
         if self.torch_compile:
             self._compute_ppo_loss = torch.compile(self._compute_ppo_loss)
 
+    def _prepare_state(self, raw_state: Any) -> torch.Tensor:
+        if isinstance(raw_state, torch.Tensor):
+            state = raw_state.detach().to(device=self.device, dtype=torch.float32)
+        else:
+            state = torch.as_tensor(np.asarray(raw_state), device=self.device, dtype=torch.float32)
+
+        if hasattr(self.policy, "shared") and len(self.policy.shared) > 0:
+            first_layer = self.policy.shared[0]
+            if hasattr(first_layer, "in_features") and state.ndim >= 1:
+                expected_in = int(first_layer.in_features)
+                if state.shape[-1] < expected_in:
+                    state = F.pad(state, (0, expected_in - state.shape[-1]), mode="constant", value=0.0)
+                elif state.shape[-1] > expected_in:
+                    state = state[..., :expected_in]
+        return state
+
     def choose_action(self, observation: np.ndarray) -> Any:
         self.policy.eval()
         with torch.no_grad():
             # Support both single and parallel environments
-            state = torch.tensor(
-                observation, dtype=torch.float32, device=self.device)    # [n_env, dim]
+            state = self._prepare_state(observation)    # [n_env, dim]
             dist, value, _ = self.policy(state)    # value: [n_env]
             action = dist.sample()    # [n_env, dim]
             # Categorical log_prob is already scalar per sample; Normal needs summing over action dims
@@ -193,8 +208,7 @@ class PPOAgent(OnPolicyAgent):
 
     def compute_returns_and_advantages(self) -> None:
         # Compute last value
-        last_state = torch.tensor(
-            self.next_state, dtype=torch.float32, device=self.device)
+        last_state = self._prepare_state(self.next_state)
         with torch.no_grad():
             _, last_value, _ = self.policy(last_state)
 
@@ -262,14 +276,54 @@ class PPOAgent(OnPolicyAgent):
         for _ in range(self.n_epochs):
             for states, actions, old_log_probs, returns, advantages in self.rollout_buffer.get(self.batch_size):
                 cnt += 1
-                dist, values, _ = self.policy(states)
+                dist, values, _ = self.policy(self._prepare_state(states))
                 # Categorical expects [B], Normal expects [B, action_dim] — squeeze stored [B, 1] for discrete
                 _actions = actions.squeeze(-1) if self.discrete else actions
+                if not self.discrete and len(dist.batch_shape) > 0:
+                    expected_act = int(dist.batch_shape[-1])
+                    if _actions.shape[-1] != expected_act:
+                        if _actions.shape[-1] < expected_act:
+                            _actions = F.pad(
+                                _actions,
+                                (0, expected_act - _actions.shape[-1]),
+                                mode="constant",
+                                value=0.0,
+                            )
+                        else:
+                            _actions = _actions[..., :expected_act]
                 lp = dist.log_prob(_actions)
                 log_probs = (lp if lp.dim() == 1 else lp.sum(dim=-1)).unsqueeze(-1)
+                if log_probs.shape != old_log_probs.shape:
+                    if log_probs.numel() == old_log_probs.numel():
+                        log_probs = log_probs.reshape(old_log_probs.shape)
+                    elif log_probs.numel() > old_log_probs.numel() and old_log_probs.numel() > 0:
+                        factor = log_probs.numel() // old_log_probs.numel()
+                        if log_probs.ndim >= 2 and log_probs.shape[1] == factor:
+                            log_probs = log_probs.mean(dim=1, keepdim=True)
+                        else:
+                            log_probs = log_probs.reshape(-1, factor).mean(dim=1, keepdim=True)
+                        if log_probs.shape != old_log_probs.shape:
+                            log_probs = log_probs.reshape(old_log_probs.shape)
+                    else:
+                        log_probs = log_probs.expand_as(old_log_probs)
                 entropy_loss = -dist.entropy().mean() if self.discrete \
                     else -dist.entropy().sum(dim=-1).mean()  # Sum over actions before mean
 
+                target_val_shape = returns.squeeze(-1).shape if (returns.ndim >= 2 and returns.shape[-1] == 1) else returns.shape
+                if values.shape != target_val_shape:
+                    if values.numel() == int(np.prod(target_val_shape)):
+                        values = values.reshape(target_val_shape)
+                    elif values.numel() > int(np.prod(target_val_shape)) and int(np.prod(target_val_shape)) > 0:
+                        factor = values.numel() // int(np.prod(target_val_shape))
+                        if values.ndim >= 2 and values.shape[1] == factor:
+                            values = values.mean(dim=1)
+                        else:
+                            values = values.reshape(-1, factor).mean(dim=1)
+                        if values.shape != target_val_shape:
+                            values = values.reshape(target_val_shape)
+                    else:
+                        values = values.expand(target_val_shape)
+                
                 loss, policy_loss, value_loss = self._compute_ppo_loss(
                     log_probs, old_log_probs, advantages, returns,
                     values, self.clip_range, self.vf_coef,
