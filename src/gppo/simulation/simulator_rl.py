@@ -8,7 +8,6 @@ import numpy as np
 import torch
 from omegaconf import DictConfig, OmegaConf
 from stable_baselines3.common.callbacks import StopTrainingOnMaxEpisodes
-
 from gppo.agents.agent import Agent
 from gppo.agents.agentfactory import AgentFactory
 from gppo.agents.sbadapter import StableBaselinesAdapter
@@ -17,7 +16,7 @@ from gppo.simulation.callbacks.sbcallbackadapter import SB3CallbackAdapter
 from gppo.simulation.envmanager import EnvManager
 from gppo.simulation.simulatorldata import SimulatorRLData
 from gppo.util.wandblogger import WandbLogger
-
+from gppo.util.seeding import seed_random_generators
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -47,6 +46,7 @@ class SimulatorRL:
         load_model: bool = False,
         device: Optional[str] = None,
         use_amp: bool = False,
+        seed: Optional[int] = None,
     ):
         if (num_episodes is None) == (num_timesteps is None):
             raise ValueError(
@@ -67,6 +67,7 @@ class SimulatorRL:
         self.device = resolve_device(device)
         self.use_amp = bool(use_amp and self.device.type == "cuda")
         self._already_trained = False
+        self.seed = seed
 
         if hasattr(self.agent, "to") and callable(self.agent.to):
             self.agent.to(self.device)
@@ -113,6 +114,9 @@ class SimulatorRL:
             sb_callbacks.append(adapted)
 
         model = self.agent.stable_baselines_unwrapped()
+        if self.seed is not None:
+            self.env_manager.vec_env.seed(self.seed)
+            self.env_manager.vec_env.action_space.seed(self.seed)
         model.learn(
             total_timesteps=total_timesteps,
             callback=sb_callbacks,
@@ -183,6 +187,12 @@ class SimulatorRL:
         entropy_values = []
 
         try:
+            if self.seed is not None:
+                # Checkpoint loading can set its own seed during evaluation.
+                if not self.agent.training:
+                    seed_random_generators(self.seed)
+                self.env_manager.vec_env.seed(self.seed)
+                self.env_manager.vec_env.action_space.seed(self.seed)
             obs = self.env_manager.reset()
             ep_return = torch.zeros(n_env, dtype=torch.float32, device=self.device)
 
@@ -244,7 +254,7 @@ class SimulatorRL:
                 if "entropy" in learning_info:
                     entropy_values.append(float(learning_info["entropy"]))
 
-                self._call_callbacks("on_learn", learning_info=learning_info)
+                    self._call_callbacks("on_learn", learning_info=learning_info)
                 obs = next_obs
 
         except (StopIteration, KeyboardInterrupt, SystemExit) as e:

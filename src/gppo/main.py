@@ -1,3 +1,4 @@
+import logging
 import os
 from functools import partial
 from typing import Callable, Optional
@@ -17,6 +18,7 @@ from gppo.simulation.callbacks.wandbcallback import WandbCallback
 from gppo.simulation.envmanager import EnvManager
 from gppo.simulation.simulator_rl import SimulatorRL
 from gppo.util.eval import evaluation_exp
+from gppo.util.seeding import seed_random_generators
 from gppo.util.wandblogger import WandbLogger
 from gppo.simulation.callbacks.earlystopcallback import EarlyStopCallback
 from gppo.simulation.callbacks.valuecalibrationcallback import ValueCalibrationCallback
@@ -34,12 +36,21 @@ def make_simulator(
     """
     Factory function to create a SimulatorRL instance with agent, environment manager, and callbacks.
     """
-    # Log each run
+    run_seed = None
+    if cfg.seed is not None:
+        # Use separate seed sequences for each repetition and for evaluation.
+        sequence = np.random.SeedSequence([cfg.seed, int(not train), run_idx])
+        run_seed = int(sequence.generate_state(1)[0])
+        seed_random_generators(run_seed)
+        logging.getLogger(__name__).info(
+            "%s run %d: seed=%d (base seed=%d)", cfg.mode.name, run_idx, run_seed, cfg.seed
+        )
+
     env_manager = EnvManager(
         env_id=cfg.environment,
         env_fn=env_fn,
         n_envs=cfg.n_envs,
-        use_subproc=True,
+        use_subproc=not cfg.render,
         norm_obs=cfg.normalize_obs
     )
     
@@ -109,7 +120,8 @@ def make_simulator(
         env_manager,
         agent,
         num_episodes=cfg.num_episodes,
-        callbacks=callbacks
+        callbacks=callbacks,
+        seed=run_seed,
     )
 
     return sim
@@ -139,8 +151,7 @@ def execute_runs(cfg: DictConfig,
     return res
 
 def make_tweaked_mujoco_env(cfg):
-    env = gym.make(cfg.environment)   # render_mode="human"
-    env.reset()
+    env = gym.make(cfg.environment, render_mode="human" if cfg.render else None)
     base_env = env.unwrapped
     base_env.model.opt.gravity[:] = np.array([0.0, 0.0, -1.62])
     return env
@@ -176,7 +187,7 @@ def report_metrics(
 
 def resolve_env_function(cfg: DictConfig, is_train: bool):
     if not is_train and cfg.mode.adjust_env: return lambda: make_tweaked_mujoco_env(cfg)
-    return lambda: gym.make(cfg.environment)
+    return lambda: gym.make(cfg.environment, render_mode="human" if cfg.render else None)
 
 def run_train_eval(cfg: DictConfig, early_stop_cb: Optional[EarlyStopCallback]):
     is_train = cfg.mode.name == "train"
@@ -270,6 +281,19 @@ def main(cfg: DictConfig):
     """
     Entrypoint of program. See hydra configs.
     """
+    if cfg.seed is not None:
+        if type(cfg.seed) is not int or cfg.seed < 0:
+            raise ValueError("seed must be a nonnegative integer or null.")
+        if cfg.mode.name not in ("train", "eval"):
+            raise ValueError("A fixed seed is supported only in train and eval modes.")
+
+    if cfg.render:
+        if cfg.mode.name not in ("train", "eval"):
+            raise ValueError("render=true is supported only in train and eval modes.")
+        if cfg.n_envs != 1:
+            print("render=true: using one environment for the live viewer.")
+            cfg.n_envs = 1
+
     print(OmegaConf.to_yaml(cfg))
 
     if cfg.results_save_path:
